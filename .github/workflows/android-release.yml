@@ -46,7 +46,7 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/seekershield-v1.0.0.apk
-          cd dist && sha256sum seekershield-v1.0.0.apk > SHA256SUMS.txt
+          (cd dist && sha256sum seekershield-v1.0.0.apk > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 

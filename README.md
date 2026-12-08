@@ -20,3 +20,15 @@
 ```bash
 gradle testDebugUnitTest assembleDebug
 ```
+
+## App Preview & Live Mainnet Verification (2026-12-08)
+
+| Radar & Dual-Source Audit (JUP) | Offline CameraX QR Scanner & PYUSD Risk Guard |
+| :---: | :---: |
+| ![SeekerShield Radar](docs/screenshots/slide1_radar.png) | ![SeekerShield QR Scan](docs/screenshots/slide2_qr.png) |
+
+| WorkManager Push Alerts & MWA Bridge | Engineering Architecture & CI Release |
+| :---: | :---: |
+| ![SeekerShield Alerts](docs/screenshots/slide3_alerts.png) | ![SeekerShield Architecture](docs/screenshots/slide4_arch.png) |
+
+- **Demo Video (1080p MP4)**: Attached to [GitHub Release v1.0.0](https://github.com/z121245017-ai/seekershield/releases/tag/v1.0.0) (`demo_seekershield_1080p.mp4`).

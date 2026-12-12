@@ -5,6 +5,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.border
@@ -27,10 +30,8 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
-import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun CameraQrScannerView(
@@ -40,10 +41,30 @@ fun CameraQrScannerView(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
-    val emitted = remember { AtomicBoolean(false) }
+    val gate = remember { QrScanGate() }
+    val providerFuture = remember(context) { ProcessCameraProvider.getInstance(context) }
+    val preview = remember { Preview.Builder().build() }
+    val analysis = remember {
+        val selector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+            )
+            .build()
+        ImageAnalysis.Builder()
+            .setResolutionSelector(selector)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+    }
 
     DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
+        onDispose {
+            analysis.clearAnalyzer()
+            executor.shutdown()
+            if (providerFuture.isDone) {
+                runCatching { providerFuture.get().unbind(preview, analysis) }
+            }
+        }
     }
 
     Box(modifier = modifier) {
@@ -51,27 +72,18 @@ fun CameraQrScannerView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 val previewView = PreviewView(ctx)
-                val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
+                    if (executor.isShutdown) return@addListener
                     try {
                         val cameraProvider = providerFuture.get()
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
-                        }
-                        val analysis = ImageAnalysis.Builder()
-                            .setTargetResolution(Size(1280, 720))
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also {
-                                it.setAnalyzer(executor, ZxingQrAnalyzer { qrText ->
-                                    if (emitted.compareAndSet(false, true)) {
-                                        ContextCompat.getMainExecutor(ctx).execute {
-                                            onQrDecoded(qrText)
-                                        }
-                                    }
-                                })
+                        preview.surfaceProvider = previewView.surfaceProvider
+                        analysis.setAnalyzer(executor, ZxingQrAnalyzer { qrText ->
+                            if (gate.shouldEmit(qrText)) {
+                                ContextCompat.getMainExecutor(ctx).execute {
+                                    if (!executor.isShutdown) onQrDecoded(qrText)
+                                }
                             }
-                        cameraProvider.unbindAll()
+                        })
                         cameraProvider.bindToLifecycle(
                             lifecycleOwner,
                             CameraSelector.DEFAULT_BACK_CAMERA,
@@ -104,19 +116,7 @@ private class ZxingQrAnalyzer(
     override fun analyze(image: ImageProxy) {
         try {
             val plane = image.planes.firstOrNull() ?: return
-            val buffer = plane.buffer
-            val bytes = ByteArray(buffer.remaining())
-            buffer.get(bytes)
-            val source = PlanarYUVLuminanceSource(
-                bytes,
-                image.width,
-                image.height,
-                0,
-                0,
-                image.width,
-                image.height,
-                false
-            )
+            val source = qrLuminance(plane.buffer, image.width, image.height, plane.rowStride) ?: return
             val bitmap = BinaryBitmap(HybridBinarizer(source))
             val result = reader.decodeWithState(bitmap)
             if (!result.text.isNullOrBlank()) {

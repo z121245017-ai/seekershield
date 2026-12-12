@@ -1,5 +1,7 @@
 package studio.novacraft.seekershield.domain
 
+import java.math.BigDecimal
+
 enum class RiskLevel(val label: String) {
     SAFE("LOW RISK"),
     CAUTION("CAUTION"),
@@ -41,7 +43,9 @@ data class OnChainMintTelemetry(
     val top10HolderPct: Double?,
     val top1HolderPct: Double?,
     val largestAccountsCount: Int,
-    val rpcEndpointUsed: String
+    val rpcEndpointUsed: String,
+    // Keep the RPC calculation for scoring even if the displayed Double rounds up to a cutoff.
+    internal val top10HolderPctDecimal: BigDecimal? = null
 )
 
 data class TokenAuditReport(

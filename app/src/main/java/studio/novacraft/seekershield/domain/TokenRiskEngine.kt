@@ -1,5 +1,6 @@
 package studio.novacraft.seekershield.domain
 
+import java.math.BigDecimal
 import kotlin.math.max
 import kotlin.math.min
 
@@ -16,12 +17,13 @@ object TokenRiskEngine {
         val flags = mutableListOf<RiskFlag>()
         var score = 100
 
-        if (onChain != null) {
-            if (!onChain.mintAuthority.isNullOrBlank()) {
+        val verified = onChain?.takeIf { it.mint == mint }
+        if (verified != null) {
+            if (!verified.mintAuthority.isNullOrBlank()) {
                 flags += RiskFlag(
                     id = "MINT_AUTH_ACTIVE",
                     title = "Active Mint Authority",
-                    detail = "Issuer (${onChain.mintAuthority.take(6)}...${onChain.mintAuthority.takeLast(4)}) can mint unlimited supply at any time.",
+                    detail = "Issuer (${verified.mintAuthority.take(6)}...${verified.mintAuthority.takeLast(4)}) can mint unlimited supply at any time.",
                     severity = RiskLevel.CRITICAL,
                     deduction = 30
                 )
@@ -36,11 +38,11 @@ object TokenRiskEngine {
                 )
             }
 
-            if (!onChain.freezeAuthority.isNullOrBlank()) {
+            if (!verified.freezeAuthority.isNullOrBlank()) {
                 flags += RiskFlag(
                     id = "FREEZE_AUTH_ACTIVE",
                     title = "Active Freeze Authority",
-                    detail = "Issuer (${onChain.freezeAuthority.take(6)}...${onChain.freezeAuthority.takeLast(4)}) can freeze buyer token accounts.",
+                    detail = "Issuer (${verified.freezeAuthority.take(6)}...${verified.freezeAuthority.takeLast(4)}) can freeze buyer token accounts.",
                     severity = RiskLevel.CRITICAL,
                     deduction = 25
                 )
@@ -55,7 +57,7 @@ object TokenRiskEngine {
                 )
             }
 
-            if (onChain.isToken2022) {
+            if (verified.isToken2022) {
                 flags += RiskFlag(
                     id = "TOKEN_2022_PROGRAM",
                     title = "SPL Token-2022 Program",
@@ -66,10 +68,12 @@ object TokenRiskEngine {
                 score -= 8
             }
 
-            val top10 = onChain.top10HolderPct
+            val top10 = verified.top10HolderPct?.takeIf { it in 0.0..100.0 }
             if (top10 != null) {
+                val concentration = verified.top10HolderPctDecimal?.takeIf { it.toDouble() == top10 }
+                    ?: BigDecimal.valueOf(top10)
                 when {
-                    top10 >= 80.0 -> {
+                    concentration >= BigDecimal.valueOf(80L) -> {
                         flags += RiskFlag(
                             id = "TOP10_EXTREME",
                             title = "Extreme Holder Concentration",
@@ -79,7 +83,7 @@ object TokenRiskEngine {
                         )
                         score -= 25
                     }
-                    top10 >= 50.0 -> {
+                    concentration >= BigDecimal.valueOf(50L) -> {
                         flags += RiskFlag(
                             id = "TOP10_HIGH",
                             title = "Elevated Top-10 Concentration",
@@ -89,7 +93,7 @@ object TokenRiskEngine {
                         )
                         score -= 14
                     }
-                    top10 >= 30.0 -> {
+                    concentration >= BigDecimal.valueOf(30L) -> {
                         flags += RiskFlag(
                             id = "TOP10_MODERATE",
                             title = "Moderate Top-10 Concentration",
@@ -121,8 +125,9 @@ object TokenRiskEngine {
             score -= 15
         }
 
-        if (market != null) {
-            val liq = market.liquidityUsd
+        val snapshot = market?.takeIf { it.mint == mint }
+        if (snapshot != null) {
+            val liq = snapshot.liquidityUsd?.takeIf { it.isFinite() && it >= 0.0 }
             if (liq != null) {
                 when {
                     liq < 10_000.0 -> {
@@ -157,7 +162,7 @@ object TokenRiskEngine {
                 }
             }
 
-            val vol = market.volume24hUsd
+            val vol = snapshot.volume24hUsd?.takeIf { it.isFinite() && it >= 0.0 }
             if (vol != null && vol < 1_000.0) {
                 flags += RiskFlag(
                     id = "VOL_DEAD",
@@ -169,7 +174,7 @@ object TokenRiskEngine {
                 score -= 10
             }
 
-            val chg = market.priceChange24hPct
+            val chg = snapshot.priceChange24hPct?.takeIf { it.isFinite() }
             if (chg != null && chg <= -40.0) {
                 flags += RiskFlag(
                     id = "DRAWDOWN_24H",
@@ -201,8 +206,8 @@ object TokenRiskEngine {
 
         return TokenAuditReport(
             mint = mint,
-            market = market,
-            onChain = onChain,
+            market = snapshot,
+            onChain = verified,
             score = clamped,
             riskLevel = level,
             flags = flags,

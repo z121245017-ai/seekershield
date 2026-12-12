@@ -801,8 +801,7 @@ private fun QuickAlertDialog(
 ) {
     var selectedCondition by remember { mutableStateOf(AlertCondition.PRICE_ABOVE) }
     val defaultThreshold = remember(report) {
-        val p = report.market?.priceUsd ?: 1.0
-        PriceAlertEvaluator.formatSmart(p * 1.05).replace(",", "")
+        PriceAlertEvaluator.suggestedThreshold(report.market, AlertCondition.PRICE_ABOVE)
     }
     var thresholdText by remember { mutableStateOf(defaultThreshold) }
 
@@ -820,11 +819,7 @@ private fun QuickAlertDialog(
                             .background(if (selectedCondition == cond) SurfaceElevated else Color.Transparent)
                             .clickable {
                                 selectedCondition = cond
-                                thresholdText = when (cond) {
-                                    AlertCondition.PRICE_ABOVE -> PriceAlertEvaluator.formatSmart((report.market?.priceUsd ?: 1.0) * 1.05).replace(",", "")
-                                    AlertCondition.PRICE_BELOW -> PriceAlertEvaluator.formatSmart((report.market?.priceUsd ?: 1.0) * 0.95).replace(",", "")
-                                    AlertCondition.LIQUIDITY_BELOW -> ((report.market?.liquidityUsd ?: 50_000.0) * 0.7).toLong().toString()
-                                }
+                                thresholdText = PriceAlertEvaluator.suggestedThreshold(report.market, cond)
                             }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically

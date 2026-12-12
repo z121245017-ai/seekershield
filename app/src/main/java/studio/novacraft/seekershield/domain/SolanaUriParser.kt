@@ -1,93 +1,110 @@
 package studio.novacraft.seekershield.domain
 
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URLDecoder
 
 object SolanaUriParser {
-    private val BASE58_REGEX = Regex("^[1-9A-HJ-NP-Za-km-z]{32,44}$")
-    private val EMBEDDED_BASE58 = Regex("([1-9A-HJ-NP-Za-km-z]{32,44})")
+    private const val BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    private val radix = BigInteger.valueOf(58)
+    private val embeddedLink = Regex("""(?i)(?<![a-z0-9])(?:solana:|https?://)\S+""")
+    private val embeddedAddress = Regex("(?<![A-Za-z0-9])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9])")
+    private val decimalAmount = Regex("""[0-9]+(?:\.[0-9]+)?""")
+    private val urlKeys = listOf("outputmint", "inputmint", "token", "mint", "address")
 
-    fun isValidBase58Address(candidate: String): Boolean {
-        val trimmed = candidate.trim()
-        return BASE58_REGEX.matches(trimmed)
+    fun isValidBase58Address(candidate: String): Boolean = isAddress(candidate.trim())
+
+    private fun isAddress(value: String): Boolean {
+        if (value.length !in 32..44) return false
+        var decoded = BigInteger.ZERO
+        for (char in value) {
+            val digit = BASE58.indexOf(char)
+            if (digit < 0) return false
+            decoded = decoded.multiply(radix).add(BigInteger.valueOf(digit.toLong()))
+        }
+        // Each leading '1' encodes a zero byte, omitted from BigInteger.bitLength().
+        return value.takeWhile { it == '1' }.length + (decoded.bitLength() + 7) / 8 == 32
     }
 
     fun parse(rawInput: String): ParsedScanTarget? {
+        if (rawInput.length > 16_384) return null // Bound work on pasted data before splitting or decoding.
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
-
-        // 1. Direct Base58 Solana mint address
-        if (isValidBase58Address(trimmed)) {
+        if (isAddress(trimmed)) {
             return ParsedScanTarget(mint = trimmed, sourceFormat = "Raw Solana Mint")
         }
 
-        // 2. Solana Pay URI: solana:<recipient>?spl-token=<mint>&amount=10&label=Foo
+        // Never retry malformed structured input as free text: it can contain other addresses.
         if (trimmed.startsWith("solana:", ignoreCase = true)) {
-            val withoutScheme = trimmed.substringAfter(":")
-            val pathPart = withoutScheme.substringBefore("?").trim()
-            val queryPart = withoutScheme.substringAfter("?", "")
-            val params = parseQuery(queryPart)
-            val splToken = params["spl-token"]?.takeIf { isValidBase58Address(it) }
-            val recipient = pathPart.takeIf { isValidBase58Address(it) }
-            val mint = splToken ?: recipient ?: return null
-            val amount = params["amount"]?.toDoubleOrNull()
-            val label = params["label"]?.takeIf { it.isNotBlank() }
+            val payload = trimmed.substringAfter(':')
+            val recipient = payload.substringBefore('?')
+            if (!isAddress(recipient) || '#' in payload) return null
+            val params = parseQuery(payload.substringAfter('?', "")) ?: return null
+            val splToken = params["spl-token"]
+            if (splToken != null && !isAddress(splToken)) return null
             return ParsedScanTarget(
-                mint = mint,
+                mint = splToken ?: recipient,
                 sourceFormat = if (splToken != null) "Solana Pay SPL-Token QR" else "Solana Pay URI",
-                label = label,
-                suggestedAmount = amount
+                label = params["label"]?.takeIf { it.isNotBlank() },
+                suggestedAmount = params["amount"]?.let(::parseAmount)
             )
         }
 
-        // 3. Popular explorer / DEX / CoinGecko URLs
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            try {
-                val uri = URI(trimmed)
-                val host = (uri.host ?: "").lowercase()
-                val queryParams = parseQuery(uri.rawQuery ?: "")
-                // Jupiter swap URL: https://jup.ag/swap/SOL-<MINT> or outputMint=<MINT>
-                val jupParam = listOf("outputMint", "inputMint", "token", "mint", "address")
-                    .firstNotNullOfOrNull { k -> queryParams[k]?.takeIf { isValidBase58Address(it) } }
-                if (jupParam != null) {
-                    return ParsedScanTarget(mint = jupParam, sourceFormat = "URL Query ($host)")
-                }
-                val segments = (uri.path ?: "").split("/", "-", "_").filter { it.isNotBlank() }
-                val segMatch = segments.lastOrNull { isValidBase58Address(it) }
-                if (segMatch != null) {
-                    return ParsedScanTarget(mint = segMatch, sourceFormat = "Explorer/DEX URL ($host)")
-                }
-            } catch (_: Exception) {
-                // Fall through to generic Base58 extraction
+        if (trimmed.startsWith("http:", true) || trimmed.startsWith("https:", true)) {
+            val uri = try {
+                URI(trimmed)
+            } catch (_: URISyntaxException) {
+                return null
             }
+            val host = uri.host?.lowercase() ?: return null
+            val params = parseQuery(uri.rawQuery.orEmpty()) ?: return null
+            val path = uri.path.orEmpty().trimEnd('/')
+            // A transaction signature is not a token, even if the path is truncated.
+            if (path.startsWith("/tx/", ignoreCase = true)) return null
+            // A malformed swap output must not silently select the input.
+            val separator = path.lastIndexOfAny(charArrayOf('-', '_'))
+            if ("outputmint" !in params && path.startsWith("/swap/", ignoreCase = true) && separator >= 0) {
+                val output = path.substring(separator + 1)
+                if (!isAddress(output)) return null
+                return ParsedScanTarget(output, "Explorer/DEX URL ($host)")
+            }
+            val target = urlKeys.firstNotNullOfOrNull { params[it] }
+            if (target != null) {
+                if (!isAddress(target)) return null
+                return ParsedScanTarget(target, "URL Query ($host)")
+            }
+            val mint = path.split("/", "-", "_").lastOrNull(::isAddress) ?: return null
+            return ParsedScanTarget(mint, "Explorer/DEX URL ($host)")
         }
 
-        // 4. Fallback: extract first plausible Solana mint from pasted chat / screenshot text
-        val match = EMBEDDED_BASE58.find(trimmed)?.groupValues?.getOrNull(1)
-        if (match != null && isValidBase58Address(match)) {
-            return ParsedScanTarget(mint = match, sourceFormat = "Extracted Mint Address")
-        }
-        return null
+        // A pasted payment link can contain both the recipient and the intended mint.
+        embeddedLink.find(trimmed)?.let { return parse(it.value) }
+        val match = embeddedAddress.findAll(trimmed).firstOrNull { isAddress(it.value) } ?: return null
+        return ParsedScanTarget(match.value, "Extracted Mint Address")
     }
 
-    private fun parseQuery(rawQuery: String): Map<String, String> {
-        if (rawQuery.isBlank()) return emptyMap()
-        val result = LinkedHashMap<String, String>()
-        for (pair in rawQuery.split("&")) {
-            if (pair.isBlank()) continue
-            val idx = pair.indexOf('=')
-            if (idx > 0) {
-                val k = decode(pair.substring(0, idx)).lowercase()
-                val v = decode(pair.substring(idx + 1))
-                result[k] = v
+    // Preserve the Double display contract, omitting suggestions that would silently change value.
+    private fun parseAmount(raw: String): Double? {
+        if (!decimalAmount.matches(raw)) return null
+        val amount = raw.toDoubleOrNull() ?: return null
+        return amount.takeIf { it.isFinite() && it > 0 && BigDecimal.valueOf(it).compareTo(BigDecimal(raw)) == 0 }
+    }
+
+    private fun parseQuery(rawQuery: String): Map<String, String>? {
+        val result = mutableMapOf<String, String>()
+        try {
+            for (pair in rawQuery.splitToSequence('&')) {
+                val key = URLDecoder.decode(pair.substringBefore('='), "UTF-8").lowercase()
+                if (key.any { it.isWhitespace() || it.isISOControl() || it == '\uFFFD' }) return null
+                // Solana Pay allows repeated references. Duplicate target fields are ambiguous.
+                if (key in result && (key in urlKeys || key == "spl-token" || key == "amount")) return null
+                result[key] = URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
             }
+        } catch (_: IllegalArgumentException) {
+            return null
         }
         return result
-    }
-
-    private fun decode(s: String): String = try {
-        URLDecoder.decode(s, "UTF-8")
-    } catch (_: Exception) {
-        s
     }
 }

@@ -3,7 +3,9 @@ package studio.novacraft.seekershield.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,7 +15,6 @@ import studio.novacraft.seekershield.data.CoinGeckoClient
 import studio.novacraft.seekershield.data.SolanaRpcClient
 import studio.novacraft.seekershield.data.WatchlistStore
 import studio.novacraft.seekershield.domain.AlertCondition
-import studio.novacraft.seekershield.domain.PriceAlertEvaluator
 import studio.novacraft.seekershield.domain.PriceAlertRule
 import studio.novacraft.seekershield.domain.SolanaPresets
 import studio.novacraft.seekershield.domain.SolanaUriParser
@@ -42,6 +43,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val store = WatchlistStore(application)
     private val cgClient = CoinGeckoClient()
     private val rpcClient = SolanaRpcClient()
+    private var scanJob: Job? = null
 
     private val _ui = MutableStateFlow(
         MainUiState(
@@ -73,11 +75,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun scanInput(raw: String, switchToRadar: Boolean = true) {
+        // Even an invalid submission supersedes a pending scan and its actionable report.
+        scanJob?.cancel()
         val parsed = SolanaUriParser.parse(raw)
         if (parsed == null) {
             _ui.update {
                 it.copy(
                     toastMessage = "No valid Solana mint or Solana Pay URI found",
+                    isLoading = false,
+                    currentReport = null,
                     parseNote = null
                 )
             }
@@ -89,13 +95,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedTab = if (switchToRadar) 0 else it.selectedTab,
                 inputText = parsed.mint,
                 isLoading = true,
+                currentReport = null,
                 parseNote = "Parsed via ${parsed.sourceFormat}" +
                     (parsed.suggestedAmount?.let { amt -> " • Suggested amount: $amt" } ?: ""),
                 toastMessage = null
             )
         }
 
-        viewModelScope.launch {
+        scanJob = viewModelScope.launch {
             val apiKey = store.getCoinGeckoApiKey()
             val rpcUrl = store.getCustomRpcUrl()
 
@@ -104,6 +111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val market = marketDef.await()
             val onChain = rpcDef.await()
+            ensureActive()
 
             val report = TokenRiskEngine.evaluate(
                 mint = parsed.mint,
@@ -119,6 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isLoading = false,
                     currentReport = report,
+                    toastMessage = it.toastMessage ?: report.errorNote,
                     recentMints = store.getRecentMints()
                 )
             }
@@ -126,7 +135,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addAlert(mint: String, symbol: String, condition: AlertCondition, threshold: Double) {
-        if (threshold <= 0.0) {
+        if (mint != mint.trim() || !SolanaUriParser.isValidBase58Address(mint)) {
+            _ui.update { it.copy(toastMessage = "Invalid Solana mint") }
+            return
+        }
+        if (!threshold.isFinite() || threshold <= 0.0) {
             _ui.update { it.copy(toastMessage = "Threshold must be greater than 0") }
             return
         }
@@ -138,8 +151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             threshold = threshold,
             enabled = true
         )
-        val updated = listOf(rule) + store.getAlerts()
-        store.saveAlerts(updated)
+        val updated = store.updateAlerts { listOf(rule) + it }
         PriceAlertWorker.schedule(getApplication())
         _ui.update {
             it.copy(
@@ -150,52 +162,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAlert(id: String) {
-        val updated = store.getAlerts().map {
-            if (it.id == id) it.copy(enabled = !it.enabled) else it
+        val updated = store.updateAlerts { rules ->
+            rules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
         }
-        store.saveAlerts(updated)
         _ui.update { it.copy(alerts = updated) }
     }
 
     fun deleteAlert(id: String) {
-        val updated = store.getAlerts().filterNot { it.id == id }
-        store.saveAlerts(updated)
+        val updated = store.updateAlerts { rules -> rules.filterNot { it.id == id } }
         _ui.update { it.copy(alerts = updated) }
     }
 
     fun runAlertsNow() {
         val app = getApplication<Application>()
         viewModelScope.launch {
-            val alerts = store.getAlerts().toMutableList()
-            if (alerts.none { it.enabled }) {
-                _ui.update { it.copy(toastMessage = "Add an active alert first") }
-                return@launch
-            }
-            val apiKey = store.getCoinGeckoApiKey()
-            val now = System.currentTimeMillis()
-            var triggeredCount = 0
-            for (i in alerts.indices) {
-                val rule = alerts[i]
-                if (!rule.enabled) continue
-                val market = cgClient.fetchSolanaToken(rule.mint, apiKey) ?: continue
-                if (PriceAlertEvaluator.shouldTrigger(rule, market, now, cooldownMs = 0L)) {
-                    val body = PriceAlertEvaluator.describeTrigger(rule, market)
-                    PriceAlertWorker.postAlertNotification(app, rule.id.hashCode(), rule.symbol, body, rule.mint)
-                    alerts[i] = rule.copy(lastTriggeredAtMs = now)
-                    triggeredCount++
-                }
-            }
-            store.saveAlerts(alerts)
-            _ui.update {
-                it.copy(
-                    alerts = alerts,
-                    toastMessage = if (triggeredCount > 0) {
-                        "$triggeredCount live alert(s) triggered — check system notification tray!"
-                    } else {
-                        "Checked live CoinGecko prices: no thresholds crossed yet."
-                    }
-                )
-            }
+            val message = PriceAlertWorker.checkNow(app)
+            val alerts = store.getAlerts()
+            _ui.update { it.copy(alerts = alerts, toastMessage = message) }
         }
     }
 
